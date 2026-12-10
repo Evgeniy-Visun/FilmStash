@@ -32,7 +32,18 @@ create table if not exists public.movies (
     username        text,
 
     -- Movie title as resolved from TMDB (falls back to the user's input).
+    -- Titles are NOT unique: Dune (1984) and Dune (2021) are different movies
+    -- with the same title, which is exactly why tmdb_id exists.
     title           text        not null,
+
+    -- TMDB's numeric movie id: the movie's real identity.
+    -- Nullable on purpose - rows written before the bot stored movie ids are
+    -- kept as-is and are still removable, just not disambiguable.
+    tmdb_id         integer,
+
+    -- Four-digit release year from TMDB. Nullable: some entries have none.
+    -- Displayed next to the title so two same-named films can be told apart.
+    release_year    integer,
 
     -- The user's own score, constrained to the 1-10 scale the bot enforces.
     personal_rating integer     not null
@@ -55,6 +66,16 @@ create table if not exists public.movies (
 );
 
 -- ---------------------------------------------------------------------------
+-- Migrations
+--
+-- `create table if not exists` above does nothing on an existing table, so
+-- these ALTERs are what actually upgrades a live database. They are
+-- idempotent, so re-running this whole file is still safe.
+-- ---------------------------------------------------------------------------
+alter table public.movies add column if not exists tmdb_id integer;
+alter table public.movies add column if not exists release_year integer;
+
+-- ---------------------------------------------------------------------------
 -- Indexes
 -- ---------------------------------------------------------------------------
 
@@ -63,10 +84,21 @@ create table if not exists public.movies (
 create index if not exists movies_user_id_created_at_idx
     on public.movies (user_id, created_at desc);
 
--- /search looks up a single title for one user. A case-insensitive functional
--- index keeps that lookup fast as the table grows.
+-- /search and /remove look up one title for one user. A case-insensitive
+-- functional index keeps that fast as the table grows. (The bot queries with
+-- an escaped ILIKE pattern, which Postgres will not index-match; at personal
+-- library sizes the scan is irrelevant, and the index still serves ad-hoc
+-- admin queries such as `where lower(title) = 'dune'`.)
 create index if not exists movies_user_id_lower_title_idx
     on public.movies (user_id, lower(title));
+
+-- One row per (user, movie). This is the real uniqueness rule: not the title,
+-- which is shared by remakes, but the TMDB id, which is not.
+-- The index is partial because tmdb_id is nullable - legacy rows (NULL) are
+-- exempt, so upgrading does not fail on duplicates logged before ids existed.
+create unique index if not exists movies_user_id_tmdb_id_uniq
+    on public.movies (user_id, tmdb_id)
+    where tmdb_id is not null;
 
 -- ---------------------------------------------------------------------------
 -- Row Level Security
@@ -78,11 +110,25 @@ create index if not exists movies_user_id_lower_title_idx
 alter table public.movies enable row level security;
 
 -- ---------------------------------------------------------------------------
--- Optional: prevent the exact same title being logged twice by one user.
--- Uncomment if you prefer an upsert-style library over a history log.
+-- Deliberately NOT created: a unique index on (user_id, lower(title)).
+--
+-- It looks tempting, but it is the bug that makes Dune (1984) and Dune (2021)
+-- impossible to keep side by side. Movie identity is tmdb_id, and the partial
+-- unique index above enforces exactly that.
 -- ---------------------------------------------------------------------------
--- create unique index if not exists movies_user_id_lower_title_uniq
---     on public.movies (user_id, lower(title));
+
+-- ---------------------------------------------------------------------------
+-- Optional: backfill tmdb_id / release_year for rows created by older versions.
+--
+-- Nothing needs this for correctness - legacy rows stay valid, `/remove` falls
+-- back to title matching for them - but it upgrades them to full
+-- disambiguation. There is no way to do it in pure SQL, so run this from a
+-- machine that has TMDB_API_KEY set:
+--
+--   python -m services.backfill_tmdb_ids            # dry run
+--   python -m services.backfill_tmdb_ids --apply    # write changes
+--
+-- ---------------------------------------------------------------------------
 
 -- ---------------------------------------------------------------------------
 -- Verification query - run after the script to confirm the table exists.
@@ -91,3 +137,4 @@ alter table public.movies enable row level security;
 -- from information_schema.columns
 -- where table_schema = 'public' and table_name = 'movies'
 -- order by ordinal_position;
+

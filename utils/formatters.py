@@ -71,6 +71,95 @@ def format_stars(value: float | None) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Disambiguation
+# ---------------------------------------------------------------------------
+def format_year(year: int | str | None) -> str:
+    """
+    Render a release year in parentheses, e.g. ``" (1984)"``.
+
+    Returns an empty string when the year is unknown, so callers can append it
+    unconditionally to a title.
+    """
+    return f" ({escape(str(year))})" if year else ""
+
+
+def format_movie_label(movie: dict[str, Any]) -> str:
+    """
+    Plain-text title with year, e.g. ``"Dune (1984)"``.
+
+    Telegram renders button text literally (no HTML), so this variant exists
+    alongside :func:`format_movie_title` rather than reusing it.
+    """
+    title = (movie.get("title") or "Unknown").strip()
+    year = movie.get("release_year")
+    return f"{title} ({year})" if year else title
+
+
+def format_movie_title(movie: dict[str, Any]) -> str:
+    """HTML-bold title with year, e.g. ``"<b>Dune</b> (1984)"``."""
+    return f"<b>{escape(movie.get('title'))}</b>{format_year(movie.get('release_year'))}"
+
+
+def format_candidate_line(index: int, movie: dict[str, Any]) -> str:
+    """
+    One numbered line of a disambiguation list.
+
+    Both the year and the TMDB rating are shown: the year separates remakes,
+    and the rating usually matches whichever film the user has in mind.
+    """
+    return (
+        f"{index}. {format_movie_title(movie)} — "
+        f"TMDB {format_rating(movie.get('imdb_rating'))}"
+    )
+
+
+def format_pick_prompt(
+    query: str, matches: list[dict[str, Any]], action: str = "add"
+) -> str:
+    """
+    Headline plus numbered candidates for an inline-keyboard picker.
+
+    ``action`` only changes the wording - "add" announces a save, "remove"
+    announces a deletion - so both flows share one layout.
+    """
+    if action == "remove":
+        noun = "movie" if len(matches) == 1 else "movies"
+        intro = (
+            f"🤔 <b>{len(matches)} matching {noun}</b> in your stash for "
+            f"“{escape(query)}”.\nWhich one should I remove?"
+        )
+    else:
+        noun = "movie" if len(matches) == 1 else "movies"
+        intro = (
+            f"🤔 <b>{len(matches)} matching {noun}</b> for "
+            f"“{escape(query)}”.\nWhich one did you mean?"
+        )
+
+    lines = [intro, ""]
+    lines.extend(
+        format_candidate_line(index, movie)
+        for index, movie in enumerate(matches, start=1)
+    )
+    return "\n".join(lines)
+
+
+def format_stash_line(index: int, row: dict[str, Any]) -> str:
+    """
+    One numbered entry of the stash list.
+
+    Shared by /list and the paginated callback view so both stay identical, and
+    by /search when several distinct films share a title.
+    """
+    created = (row.get("created_at") or "")[:10]  # YYYY-MM-DD
+    return (
+        f"{index}. {format_movie_title(row)} — "
+        f"you: <b>{row.get('personal_rating')}/10</b>, "
+        f"TMDB: {format_rating(row.get('imdb_rating'))} "
+        f"<i>({escape(created)})</i>"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Composite cards
 # ---------------------------------------------------------------------------
 def format_movie_card(
@@ -78,7 +167,7 @@ def format_movie_card(
     personal_rating: int | None,
     imdb_rating: float | None,
     plot: str | None,
-    release_year: str | None = None,
+    release_year: int | str | None = None,
     heading: str = "Saved to your stash",
     emoji: str = "✅",
 ) -> str:
@@ -102,7 +191,7 @@ def format_movie_card(
     emoji
         Leading emoji for the headline.
     """
-    year = f" ({escape(release_year)})" if release_year else ""
+    year = format_year(release_year)
     return (
         f"{emoji} <b>{escape(heading)}</b>\n\n"
         f"🎬 <b>{escape(title)}</b>{year}\n"
@@ -116,16 +205,11 @@ def format_stash_list(rows: list[dict[str, Any]], limit: int = 10) -> str:
     """
     Render the /list output for a user's most recent movies.
 
-    ``rows`` are Supabase records with keys: title, personal_rating,
-    imdb_rating, created_at.
+    ``rows`` are Supabase records with keys: title, release_year,
+    personal_rating, imdb_rating, created_at.
     """
     lines = [f"🍿 <b>Your last {limit} movies</b>\n"]
-    for index, row in enumerate(rows, start=1):
-        created = (row.get("created_at") or "")[:10]  # YYYY-MM-DD
-        lines.append(
-            f"{index}. <b>{escape(row.get('title'))}</b> — "
-            f"you: <b>{row.get('personal_rating')}/10</b>, "
-            f"TMDB: {format_rating(row.get('imdb_rating'))} "
-            f"<i>({escape(created)})</i>"
-        )
+    lines.extend(
+        format_stash_line(index, row) for index, row in enumerate(rows, start=1)
+    )
     return "\n".join(lines)

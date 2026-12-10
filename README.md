@@ -15,10 +15,18 @@ Each user's library is private — every query is scoped by the Telegram numeric
 |---|---|
 | `/start` | Welcome message, usage help, and a button to open the Mini App dashboard. |
 | `/help` | Alias for `/start`. |
-| `/add <Title> <Rating>` | Looks the title up on TMDB, saves it, replies with a poster card. |
+| `/add <Title> [Year] <Rating>` | Looks the title up on TMDB, saves it, replies with a poster card. Asks which film you mean when a title is shared. |
 | `/list` | The 10 most recent movies **you** logged. |
 | `/search <Title>` | Checks whether **you** already logged a movie and shows your rating + plot. |
-| `/remove <Title>` | Deletes a movie from **your** stash (case-insensitive exact title match). |
+| `/remove <Title>` | Deletes a movie from **your** stash (case-insensitive exact title match, with a picker when two films share the name). |
+
+> **Same title, different film.** *Dune* (1984) and *Dune* (2021) are two
+> different movies that a title alone cannot tell apart, so every row also
+> stores TMDB's movie id (`tmdb_id`) and the release year. When a lookup returns
+> several films with the same exact title, the bot shows an inline keyboard
+> (`Dune (1984)` / `Dune (2021)`) and saves whichever one you tap — nothing is
+> written before you choose. Add the year to skip the question:
+> `/add Dune 2021 8`.
 
 ---
 
@@ -39,12 +47,14 @@ filmstash-bot/
 │   ├── __init__.py          # Exports `register_all_handlers(app)`
 │   ├── start.py             # /start, /help, main menu with Mini App button
 │   ├── movies.py            # /add, /list, /search, /remove
+│   ├── movie_flow.py        # Shared save/remove tail + picker keyboards & state
 │   └── callbacks.py         # Inline keyboard handling & pagination
 │
 ├── services/                # Data and external API abstraction layer
 │   ├── __init__.py
 │   ├── supabase_client.py   # Supabase CRUD for movies
-│   └── tmdb_client.py       # TMDB API calls (posters, ratings, plots)
+│   ├── tmdb_client.py       # TMDB API calls (search, candidate ranking, details)
+│   └── backfill_tmdb_ids.py # One-off migration: fill in tmdb_id for old rows
 │
 ├── web/                     # Mini App / Web Dashboard static frontend
 │   └── index.html           # Single-page web dashboard
@@ -129,8 +139,9 @@ If you see that error, jump to [Setup step 3](#3-create-the-supabase-database).
    order by ordinal_position;
    ```
 
-   You should get **9 rows**: `id`, `user_id`, `username`, `title`,
-   `personal_rating`, `imdb_rating`, `poster_url`, `plot`, `created_at`.
+   You should get **11 rows**: `id`, `user_id`, `username`, `title`,
+   `tmdb_id`, `release_year`, `personal_rating`, `imdb_rating`, `poster_url`,
+   `plot`, `created_at`.
    If you get 0 rows, the script did not run — repeat step 2.
 4. From **Project Settings → API**, copy:
    - **Project URL** → `SUPABASE_URL`
@@ -138,6 +149,45 @@ If you see that error, jump to [Setup step 3](#3-create-the-supabase-database).
 
 > ⚠️ The `service_role` key bypasses Row Level Security. Keep it server-side
 > only — never ship it in a browser or mobile app.
+
+### 3b. Upgrading a database created by an older version
+
+If your `movies` table already exists (it has **9** columns and no `tmdb_id`),
+the bot will refuse to save anything until it is migrated. `/add` replies:
+
+> 💾 Your database needs an update before I can save movies.
+
+Fix it in two steps.
+
+**1. Apply the schema change.** Re-running the whole of [`schema.sql`](schema.sql:1)
+is safe — every statement is idempotent — or run just the two lines that
+matter:
+
+```sql
+alter table public.movies add column if not exists tmdb_id integer;
+alter table public.movies add column if not exists release_year integer;
+
+-- Uniqueness is per movie id, not per title, so Dune 1984 and Dune 2021 can
+-- coexist. Partial, because pre-migration rows have no id.
+create unique index if not exists movies_user_id_tmdb_id_uniq
+    on public.movies (user_id, tmdb_id)
+    where tmdb_id is not null;
+```
+
+**2. (Optional) Backfill the existing rows.** Old rows keep `tmdb_id = null`;
+they stay valid and `/remove` still handles them as a title-wide "legacy"
+group, but they cannot be disambiguated. To upgrade them, run the migration
+from your machine while `.env` is loaded:
+
+```cmd
+.venv\Scripts\python.exe -m services.backfill_tmdb_ids           # dry run, shows the plan
+.venv\Scripts\python.exe -m services.backfill_tmdb_ids --apply   # writes the ids
+```
+
+The dry run prints one line per row (`would become Dune (2021) [tmdb 438631]`)
+and touches nothing. Rows whose title matches several films are reported and
+**skipped** — guessing there would attach the wrong movie. Rows you already have
+under a real id are reported as duplicates and left alone.
 
 ### 4. Configure the environment
 
@@ -303,14 +353,32 @@ user's Telegram id — see the note in the file.
 ```
 /add The Matrix 9
 /add Blade Runner 2049 10
+/add Dune 2021 8
 /list
 /search Inception
 /remove The Matrix
 ```
 
 The rating is always the **last** token, so multi-word titles work without
-quotes. `/remove` takes the whole title as its argument, so multi-word titles
-work there too.
+quotes. A four-digit token just before the rating is read as a release year
+(`/add Dune 2021 8` targets the remake); if no film with that year exists the
+bot retries with the year as part of the title, so `/add Blade Runner 2049 9`
+still finds *Blade Runner 2049*. `/remove` takes the whole title as its argument.
+
+When a title is shared by several films, both `/add` and `/remove` answer with
+an inline keyboard instead of acting:
+
+```
+🤔 2 matching movies for “Dune”.
+Which one did you mean?
+
+1. Dune (2021) — TMDB 7.8/10
+2. Dune (1984) — TMDB 6.2/10
+```
+
+Tapping a button carries the TMDB id (`pick:438631` / `del:841`), so the bot
+saves or deletes exactly that film. The menu expires after 10 minutes and can
+only be used once, so a double tap cannot add or remove the same movie twice.
 
 ---
 
@@ -336,12 +404,18 @@ work there too.
 | `id` | `uuid` | Primary key, `gen_random_uuid()`. |
 | `user_id` | `bigint` | Telegram numeric id. **NOT NULL.** |
 | `username` | `text` | Telegram `@username` (nullable). |
-| `title` | `text` | **NOT NULL.** |
+| `title` | `text` | **NOT NULL.** Not unique — remakes share titles. |
+| `tmdb_id` | `integer` | TMDB movie id: the movie's real identity. Nullable for rows written before it existed. |
+| `release_year` | `integer` | TMDB release year, shown next to the title to tell remakes apart. |
 | `personal_rating` | `integer` | **NOT NULL**, `CHECK (1..10)`. |
 | `imdb_rating` | `numeric(3,1)` | TMDB `vote_average`, nullable. |
 | `poster_url` | `text` | Full TMDB CDN URL. |
 | `plot` | `text` | TMDB overview. |
 | `created_at` | `timestamptz` | Defaults to `now()`. |
+
+Uniqueness is enforced by the partial index `movies_user_id_tmdb_id_uniq` on
+`(user_id, tmdb_id) where tmdb_id is not null` — one entry per user per movie,
+not per title. That is why `Dune (1984)` and `Dune (2021)` can sit side by side.
 
 ---
 
@@ -354,6 +428,8 @@ work there too.
 | `Database is not configured` | `SUPABASE_URL` / `SUPABASE_KEY` missing. |
 | `Could not save the movie` | `schema.sql` wasn't run, or the key lacks write access. |
 | `PGRST205: Could not find the table 'public.movies'` | `schema.sql` was never run. See [Setup step 3](#3-create-the-supabase-database). |
+| `PGRST204: Could not find the 'tmdb_id' column` | The table predates this version. Run [Setup step 3b](#3b-upgrading-a-database-created-by-an-older-version). |
+| `/add` says "Your database needs an update" | Same fix: apply the `tmdb_id` / `release_year` migration. |
 | `42501: new row violates row-level security policy` | You're using the `anon` key. Switch to `service_role`. See below. |
 | Bot silent | Check the token, and that only one instance is polling. |
 | `Conflict: terminated by other getUpdates request` | A second bot instance is polling. Kill stray `python.exe` processes. |
