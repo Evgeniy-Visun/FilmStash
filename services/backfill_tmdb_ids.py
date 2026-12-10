@@ -52,6 +52,23 @@ EXIT_OK = 0
 EXIT_FAILED = 2
 
 
+def _make_console_safe() -> None:
+    """
+    Stop the report from crashing on a non-UTF-8 console.
+
+    Windows terminals default to a legacy code page (cp1252/cp437), where a
+    ``UnicodeEncodeError`` is raised for characters outside it - and that
+    includes real film titles such as "Amélie" or any Cyrillic entry. Aborting
+    halfway through a migration because of a print is unacceptable, so both
+    streams are switched to replace unencodable characters with "?" instead of
+    raising. Output stays byte-identical on UTF-8 platforms (Linux/Render).
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="replace")
+
+
 def _resolve(title: str) -> tuple[dict[str, Any] | None, str]:
     """
     Find the single movie a legacy row refers to.
@@ -78,24 +95,24 @@ def _migrate_row(row: dict[str, Any], *, apply: bool) -> str:
     row_id = row.get("id")
     title = (row.get("title") or "").strip()
     if not row_id or not title:
-        print(f"  … row {row!r}: skipped - no id or no title")
+        print(f"  - row {row!r}: skipped - no id or no title")
         return "skipped"
 
     try:
         movie, reason = _resolve(title)
     except ExternalServiceError as exc:
-        print(f"  ✗ {title!r}: TMDB lookup failed ({exc})")
+        print(f"  !! {title!r}: TMDB lookup failed ({exc})")
         return "failed"
 
     if movie is None:
-        print(f"  … {title!r}: skipped - {reason}")
+        print(f"  - {title!r}: skipped - {reason}")
         return "skipped"
 
     tmdb_id = int(movie["tmdb_id"])
     label = f"{format_movie_label(movie)} [tmdb {tmdb_id}]"
 
     if not apply:
-        print(f"  → {title!r} would become {label}")
+        print(f"  -> {title!r} would become {label}")
         return "updated"
 
     try:
@@ -104,14 +121,14 @@ def _migrate_row(row: dict[str, Any], *, apply: bool) -> str:
         print(f"  = {title!r}: skipped - already in the stash as {label}")
         return "skipped"
     except ExternalServiceError as exc:
-        print(f"  ✗ {title!r}: write failed ({exc})")
+        print(f"  !! {title!r}: write failed ({exc})")
         return "failed"
 
     if not changed:
-        print(f"  … {title!r}: skipped - already migrated")
+        print(f"  - {title!r}: skipped - already migrated")
         return "skipped"
 
-    print(f"  ✓ {title!r} → {label}")
+    print(f"  ok {title!r} -> {label}")
     return "updated"
 
 
@@ -136,6 +153,10 @@ def main(argv: list[str] | None = None) -> int:
         help=f"maximum number of legacy rows to scan (default {DEFAULT_LIMIT})",
     )
     args = parser.parse_args(argv)
+
+    # Must run before the first print: a legacy console code page would
+    # otherwise abort the run with UnicodeEncodeError.
+    _make_console_safe()
 
     logging.basicConfig(
         level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
